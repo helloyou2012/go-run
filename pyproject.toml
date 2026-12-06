@@ -1,0 +1,13 @@
+[project]
+name = "go-run"
+version = "0.1.0"
+description = "围棋棋谱图片识别:图片 → 真实棋盘坐标(SGF / JSON / 坐标列表)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python-headless>=4.10",
+]
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

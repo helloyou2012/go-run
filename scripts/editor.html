@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>围棋棋谱识别 · 人工校准</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--line:#e3e6ea;--text:#1f2328;--muted:#667085;--accent:#2563eb;--ok:#059669;--err:#dc2626;--black:#e11d48;--white:#2563eb;--empty:#16a34a}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif;background:var(--bg);color:var(--text)}
+header{padding:24px 28px 8px;max-width:1400px;margin:0 auto}
+h1{font-size:22px;margin:0 0 6px}
+.hint{color:var(--muted);font-size:13px;line-height:1.6}
+main{max-width:1400px;margin:0 auto;padding:8px 28px 40px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-top:16px}
+.drop{border:2px dashed #c7cdd6;border-radius:12px;padding:28px;text-align:center;transition:.15s;background:#fbfcfe}
+.drop.over{border-color:var(--accent);background:#eff6ff}
+.drop p{margin:6px 0}
+button{font:inherit;padding:7px 14px;border:1px solid var(--line);background:#fff;border-radius:8px;cursor:pointer}
+button:hover:not(:disabled){border-color:#9aa4b2;background:#f8fafc}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover:not(:disabled){background:#1d4ed8}
+button:disabled{opacity:.45;cursor:not-allowed}
+select{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px}
+.status{font-size:13px;color:var(--muted)}
+.status.err{color:var(--err)}
+.status.ok{color:var(--ok)}
+.preview{margin-top:14px}
+.preview img{max-width:100%;max-height:340px;border-radius:8px;border:1px solid var(--line);display:block}
+.toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:18px 0 10px}
+.toolbar .summary{font-size:14px;color:var(--muted);margin-right:auto}
+.wrap{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;min-width:0}
+.card h3{font-size:14px;margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.card h3 .cnt{color:var(--muted);font-weight:400}
+.ops{display:flex;flex-wrap:wrap;gap:4px;margin:0 0 8px}
+.ops button{padding:2px 7px;font-size:11px;line-height:1.5;border-radius:6px}
+.ops .opl{font-size:11px;color:var(--muted);align-self:center;margin:0 2px 0 4px}
+.box{position:relative;display:block;line-height:0;border-radius:8px;overflow:hidden;background:#f8fafc}
+.box img,.box canvas{display:block;width:100%;height:auto}
+.box svg{position:absolute;inset:0;width:100%;height:100%}
+.box circle{cursor:pointer}
+.card .foot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:var(--muted)}
+.card .foot button{padding:3px 9px;font-size:12px}
+.card.error{color:var(--err)}
+</style>
+</head>
+<body>
+<header>
+  <h1>围棋棋谱识别 · 人工校准</h1>
+  <p class="hint">上传棋书页或棋盘截图 → 自动识别 → 点击交叉点修正 → 导出修正 JSON / SGF。图片只在本机处理。</p>
+</header>
+<main>
+  <section class="panel">
+    <div id="drop" class="drop">
+      <input id="file" type="file" accept="image/*" hidden>
+      <p><button id="pick">选择图片</button> 或把图片拖到这里</p>
+      <p class="hint">支持棋书习题页(一页多图)或单张完整棋盘。</p>
+    </div>
+    <div class="controls">
+      <label>路数提示
+        <select id="sizeHint">
+          <option value="">自动</option>
+          <option value="9">9 路</option>
+          <option value="13">13 路</option>
+          <option value="19">19 路</option>
+        </select>
+      </label>
+      <label>识别方案
+        <select id="classifier">
+          <option value="cnn">小 CNN(默认,快)</option>
+          <option value="ridge">岭回归</option>
+          <option value="ring">环形阈值</option>
+          <option value="diag">对角线阈值</option>
+          <option value="vision">ResNet18(需 torch)</option>
+          <option value="vote3">三分类器融合(需 torch)</option>
+        </select>
+      </label>
+      <button id="recognize" class="primary" disabled>开始识别</button>
+      <button id="loadJson" disabled>加载修正 JSON</button>
+      <input id="jsonFile" type="file" accept=".json,application/json" hidden>
+      <span id="status" class="status"></span>
+    </div>
+    <div id="preview" class="preview" hidden><img id="previewImg" alt="上传预览"></div>
+  </section>
+
+  <section id="results" hidden>
+    <div class="toolbar">
+      <span id="summary" class="summary"></span>
+      <button id="exportJson" class="primary">导出修正 JSON</button>
+      <button id="resetAll">重置为识别结果</button>
+    </div>
+    <div id="diagrams" class="wrap"></div>
+  </section>
+</main>
+
+<script>
+(() => {
+"use strict";
+const COLS = "ABCDEFGHJKLMNOPQRST";
+const S = { file: null, name: "", data: null, state: [], page: null, dataURL: "" };
+
+const $ = (id) => document.getElementById(id);
+
+function setStatus(text, kind = "") {
+  const el = $("status");
+  el.textContent = text;
+  el.className = "status" + (kind ? " " + kind : "");
+}
+
+function baseName() {
+  const n = (S.name || "board").replace(/\.[^.]+$/, "").trim();
+  return n || "board";
+}
+
+function fileToDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(new Error("读取图片失败"));
+    r.readAsDataURL(file);
+  });
+}
+
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error("页面图片加载失败"));
+    im.src = src;
+  });
+}
+
+async function postJSON(url, body) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+function recognizeImage(image) {
+  const hint = $("sizeHint").value;
+  return postJSON("/api/recognize", {
+    name: S.name, image, size_hint: hint ? Number(hint) : null,
+    classifier: $("classifier").value,
+  });
+}
+
+function chooseFile(file) {
+  if (!file) return;
+  if (!file.type.startsWith("image/")) { setStatus("请选择图片文件", "err"); return; }
+  S.file = file;
+  S.name = file.name || "board";
+  S.data = null;
+  S.state = [];
+  S.page = null;
+  S.dataURL = "";
+  $("previewImg").src = URL.createObjectURL(file);
+  $("preview").hidden = false;
+  $("recognize").disabled = false;
+  $("loadJson").disabled = false;
+  $("results").hidden = true;
+  setStatus(`已选择 ${S.name}`);
+}
+
+$("pick").onclick = () => $("file").click();
+$("file").onchange = (e) => chooseFile(e.target.files[0]);
+
+const drop = $("drop");
+["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => {
+  e.preventDefault();
+  drop.classList.add("over");
+}));
+["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => {
+  e.preventDefault();
+  drop.classList.remove("over");
+}));
+drop.addEventListener("drop", (e) => {
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  chooseFile(f);
+});
+
+async function recognize() {
+  if (!S.file) return;
+  const btn = $("recognize");
+  btn.disabled = true;
+  setStatus("识别中…");
+  const t0 = performance.now();
+  try {
+    const image = await fileToDataURL(S.file);
+    S.dataURL = image;
+    const data = await recognizeImage(image);
+    const page = await loadImage(data.page_img);
+    S.data = data;
+    S.page = page;
+    S.data.diagrams.forEach((d) => {
+      if (d.grid) d.grid0 = d.grid.map((a) => a.slice());
+    });
+    S.state = data.diagrams.map((d) => d.matrix ? d.matrix.map((row) => row.slice()) : null);
+    renderAll();
+    $("results").hidden = false;
+    const fail = data.failed && data.failed.length ? `,失败 ${data.failed.join(",")}` : "";
+    setStatus(`识别完成:${data.count} 个棋图${fail} · ${Math.round(performance.now() - t0)} ms`, "ok");
+  } catch (e) {
+    setStatus(`识别失败:${e.message}`, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("recognize").onclick = recognize;
+
+const SCHEME_NAMES = {
+  cnn: "小 CNN", ridge: "岭回归", ring: "环形阈值", diag: "对角线阈值",
+  vision: "ResNet18", vote3: "三分类器融合",
+};
+$("classifier").onchange = () => {
+  const name = SCHEME_NAMES[$("classifier").value] || $("classifier").value;
+  setStatus(`已选择 ${name};点「开始识别」重新识别整页,或对单张图点「重新分类」`);
+};
+
+function matrixCounts(matrix) {
+  let b = 0, w = 0;
+  for (const row of matrix) for (const v of row) {
+    if (v === 1) b++;
+    else if (v === 2) w++;
+  }
+  return { b, w };
+}
+
+function regularGridFor(grid, n) {
+  if (!grid || !grid.length) return Array.from({ length: n }, (_, i) => i * 20);
+  if (grid.length === n) return grid.slice();
+  const step = grid.length > 1 ? (grid[grid.length - 1] - grid[0]) / (grid.length - 1) : 20;
+  const center = (grid[0] + grid[grid.length - 1]) / 2;
+  return Array.from({ length: n }, (_, i) => center + (i - (n - 1) / 2) * step);
+}
+
+function gridFromBox(bbox, nx, ny) {
+  const [x, y, w, h] = bbox;
+  return [
+    Array.from({ length: nx }, (_, i) => (nx > 1 ? x + i * w / (nx - 1) : x + w / 2)),
+    Array.from({ length: ny }, (_, j) => (ny > 1 ? y + j * h / (ny - 1) : y + h / 2)),
+  ];
+}
+
+async function loadCorrected(file) {
+  if (!S.file) { setStatus("请先选择对应图片,再加载修正 JSON", "err"); return; }
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch (e) {
+    setStatus(`JSON 解析失败:${e.message}`, "err");
+    return;
+  }
+  const list = Array.isArray(parsed) ? parsed : parsed.diagrams;
+  if (!Array.isArray(list) || !list.length) {
+    setStatus("JSON 中没有 diagrams 数据", "err");
+    return;
+  }
+  try {
+    let autoData = S.data;
+    if (!autoData || !S.page) {
+      setStatus("正在识别图片以对齐格线…");
+      const image = S.dataURL || await fileToDataURL(S.file);
+      S.dataURL = image;
+      autoData = await recognizeImage(image);
+      S.page = await loadImage(autoData.page_img);
+    }
+    const autoByIndex = new Map((autoData.diagrams || []).map((d) => [d.index, d]));
+    const merged = [];
+    let fallback = 0;
+    list.forEach((d, k) => {
+      const idx = Number.isFinite(Number(d.index)) ? Number(d.index) : k + 1;
+      let matrix = d.matrix;
+      let size = Array.isArray(d.size) ? d.size.map(Number) : null;
+      if (!size && Array.isArray(matrix) && matrix.length) size = [matrix[0].length, matrix.length];
+      if (!Array.isArray(matrix) || !size || size.length !== 2) {
+        throw new Error(`棋图 #${idx} 缺少 matrix/size`);
+      }
+      const [nx, ny] = size;
+      if (matrix.length !== ny || matrix.some((row) => !Array.isArray(row) || row.length !== nx)) {
+        throw new Error(`棋图 #${idx} 矩阵尺寸与 size 不一致`);
+      }
+      const auto = autoByIndex.get(idx);
+      let grid;
+      if (auto && auto.grid) {
+        grid = [regularGridFor(auto.grid[0], nx), regularGridFor(auto.grid[1], ny)];
+      } else {
+        fallback++;
+        const box = d.bbox || (auto && auto.bbox) || [0, 0, S.page.naturalWidth, S.page.naturalHeight];
+        grid = gridFromBox(box, nx, ny);
+      }
+      const { b, w } = matrixCounts(matrix);
+      merged.push({
+        index: idx,
+        bbox: d.bbox || (auto && auto.bbox) || null,
+        size: [nx, ny],
+        matrix,
+        grid,
+        grid0: grid.map((a) => a.slice()),
+        black_count: b,
+        white_count: w,
+      });
+    });
+    S.data = {
+      name: S.name,
+      page_img: autoData.page_img,
+      count: merged.length,
+      failed: [],
+      diagrams: merged,
+    };
+    S.state = merged.map((d) => d.matrix.map((row) => row.slice()));
+    renderAll();
+    $("results").hidden = false;
+    const note = fallback ? `,${fallback} 图用 bbox 估格线` : "";
+    setStatus(`已加载修正 JSON:${merged.length} 图${note}`, "ok");
+  } catch (e) {
+    setStatus(`加载修正 JSON 失败:${e.message}`, "err");
+  }
+}
+
+$("loadJson").onclick = () => {
+  if (!S.file) {
+    setStatus("请先选择对应图片,再加载修正 JSON", "err");
+    return;
+  }
+  $("jsonFile").click();
+};
+$("jsonFile").onchange = (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (f) loadCorrected(f);
+};
+
+function gridStep(d, axis) {
+  const g = d.grid && d.grid[axis];
+  if (g && g.length > 1) return Math.abs(g[1] - g[0]);
+  return 20;
+}
+
+function medianStep(d) {
+  const ds = [];
+  for (const axis of [0, 1]) {
+    const g = d.grid[axis];
+    for (let i = 1; i < g.length; i++) ds.push(Math.abs(g[i] - g[i - 1]));
+  }
+  ds.sort((a, b) => a - b);
+  return ds.length ? ds[Math.floor(ds.length / 2)] : 20;
+}
+
+function hasStones(st, axis, index) {
+  if (!st) return true;
+  return axis === 0
+    ? st.some((row) => row[index] !== 0)
+    : st[index].some((v) => v !== 0);
+}
+
+function viewFor(d, di) {
+  const step = medianStep(d);
+  const st = S.state[di];
+  const [nx, ny] = d.size;
+  const xs = d.grid[0], ys = d.grid[1];
+  const gx0 = Math.min(...xs), gx1 = Math.max(...xs);
+  const gy0 = Math.min(...ys), gy1 = Math.max(...ys);
+  const pw = S.page ? S.page.naturalWidth : 100000;
+  const ph = S.page ? S.page.naturalHeight : 100000;
+  // 边上有子时留 0.55 格保证棋子完整;边上为空时只留 0.12 格,
+  // 避免把棋盘外的题号/说明文字带进来
+  const padOf = (has) => Math.max(1, Math.ceil((has ? 0.55 : 0.0) * step));
+  const padL = padOf(hasStones(st, 0, 0));
+  const padR = padOf(hasStones(st, 0, nx - 1));
+  const padT = padOf(hasStones(st, 1, 0));
+  const padB = padOf(hasStones(st, 1, ny - 1));
+  // 允许负坐标:棋盘贴着页面边缘时,用白边显示页面外的格点
+  const x0 = Math.max(-2 * step, Math.floor(gx0 - padL));
+  const y0 = Math.max(-2 * step, Math.floor(gy0 - padT));
+  const x1 = Math.min(pw + 2 * step, Math.ceil(gx1 + padR) + 1);
+  const y1 = Math.min(ph + 2 * step, Math.ceil(gy1 + padB) + 1);
+  return {
+    x0, y0, w: x1 - x0, h: y1 - y0,
+    gx: xs.map((v) => v - x0),
+    gy: ys.map((v) => v - y0),
+  };
+}
+
+function counts(di) {
+  let b = 0, w = 0;
+  for (const row of S.state[di]) for (const v of row) {
+    if (v === 1) b++;
+    else if (v === 2) w++;
+  }
+  return { b, w };
+}
+
+function paintCard(di) {
+  const card = document.querySelector(`[data-card="${di}"]`);
+  if (!card) return;
+  const d = S.data.diagrams[di];
+  const step = gridStep(d, 0);
+  card.querySelectorAll("circle").forEach((c) => {
+    const v = S.state[di][+c.dataset.j][+c.dataset.i];
+    if (v === 1) {
+      c.setAttribute("fill", "none");
+      c.setAttribute("stroke", "var(--black)");
+      c.setAttribute("stroke-width", Math.max(1.6, step * 0.08));
+      c.setAttribute("r", step * 0.32);
+    } else if (v === 2) {
+      c.setAttribute("fill", "none");
+      c.setAttribute("stroke", "var(--white)");
+      c.setAttribute("stroke-width", Math.max(1.6, step * 0.08));
+      c.setAttribute("r", step * 0.32);
+    } else {
+      c.setAttribute("fill", "var(--empty)");
+      c.setAttribute("stroke", "none");
+      c.setAttribute("fill-opacity", "0.55");
+      c.setAttribute("r", Math.max(2, step * 0.10));
+    }
+  });
+  const { b, w } = counts(di);
+  const cnt = card.querySelector(".cnt");
+  if (cnt) cnt.textContent = `黑${b} 白${w}`;
+}
+
+function makeButton(text, fn, title) {
+  const b = document.createElement("button");
+  b.textContent = text;
+  b.title = title || "";
+  b.onclick = fn;
+  return b;
+}
+
+function addLine(di, axis, side) {
+  const d = S.data.diagrams[di];
+  const st = S.state[di];
+  const step = gridStep(d, axis);
+  if (axis === 1) {
+    st[side === 0 ? "unshift" : "push"](new Array(d.size[0]).fill(0));
+    const at = side === 0 ? 0 : d.grid[1].length - 1;
+    d.grid[1][side === 0 ? "unshift" : "push"](d.grid[1][at] + (side === 0 ? -step : step));
+    d.size[1]++;
+  } else {
+    for (const row of st) row[side === 0 ? "unshift" : "push"](0);
+    const at = side === 0 ? 0 : d.grid[0].length - 1;
+    d.grid[0][side === 0 ? "unshift" : "push"](d.grid[0][at] + (side === 0 ? -step : step));
+    d.size[0]++;
+  }
+  renderAll();
+}
+
+function delLine(di, axis, side) {
+  const d = S.data.diagrams[di];
+  const st = S.state[di];
+  if (d.size[axis] <= 1) return;
+  if (axis === 1) {
+    st[side === 0 ? "shift" : "pop"]();
+    d.grid[1][side === 0 ? "shift" : "pop"]();
+    d.size[1]--;
+  } else {
+    for (const row of st) row[side === 0 ? "shift" : "pop"]();
+    d.grid[0][side === 0 ? "shift" : "pop"]();
+    d.size[0]--;
+  }
+  renderAll();
+}
+
+function nudgeGrid(di, dx, dy) {
+  const d = S.data.diagrams[di];
+  if (!d.grid) return;
+  d.grid[0] = d.grid[0].map((v) => v + dx);
+  d.grid[1] = d.grid[1].map((v) => v + dy);
+  renderAll();
+}
+
+function scaleGrid(di, factor) {
+  const d = S.data.diagrams[di];
+  if (!d.grid) return;
+  for (const axis of [0, 1]) {
+    const g = d.grid[axis];
+    if (g.length < 2) continue;
+    const c = (g[0] + g[g.length - 1]) / 2;
+    d.grid[axis] = g.map((v) => c + (v - c) * factor);
+  }
+  renderAll();
+}
+
+function resetGrid(di) {
+  const d = S.data.diagrams[di];
+  if (!d.grid) return;
+  const base = d.grid0;
+  if (base && base[0].length === d.size[0] && base[1].length === d.size[1]) {
+    d.grid = base.map((a) => a.slice());
+    renderAll();
+    return;
+  }
+  for (const axis of [0, 1]) {
+    const g = d.grid[axis];
+    const n = g.length;
+    let step = n > 1 ? Math.abs(g[n - 1] - g[0]) / (n - 1) : 20;
+    if (base && base[axis].length > 1) {
+      const bg = base[axis];
+      step = (bg[bg.length - 1] - bg[0]) / (bg.length - 1);
+    }
+    const c = (g[0] + g[g.length - 1]) / 2;
+    d.grid[axis] = Array.from({ length: n }, (_, i) => c + (i - (n - 1) / 2) * step);
+  }
+  renderAll();
+}
+
+function shiftCells(di, axis, dir) {
+  const d = S.data.diagrams[di];
+  if (!d || !d.grid) return;
+  const s = medianStep(d);
+  d.grid[axis] = d.grid[axis].map((v) => v + dir * s);
+  reclassify(di);
+}
+
+async function autoAlign(di) {
+  const d = S.data.diagrams[di];
+  if (!d || !d.grid) return;
+  setStatus("正在按棋子中心自动对齐…");
+  try {
+    if (!S.dataURL) S.dataURL = await fileToDataURL(S.file);
+    const j = await postJSON("/api/auto_align", {
+      image: S.dataURL, bbox: d.bbox, grid: d.grid,
+      classifier: $("classifier").value,
+    });
+    d.grid = j.grid.map((a) => a.slice());
+    d.grid0 = d.grid.map((a) => a.slice());
+    d.size = j.size;
+    d.matrix = j.matrix;
+    d.black_count = j.black_count;
+    d.white_count = j.white_count;
+    S.state[di] = j.matrix.map((row) => row.slice());
+    renderAll();
+    setStatus("已按棋子中心重新对齐并分类", "ok");
+  } catch (e) {
+    setStatus(`自动对齐失败:${e.message}`, "err");
+  }
+}
+
+async function reclassify(di) {
+  const d = S.data.diagrams[di];
+  if (!d || !d.grid) return;
+  setStatus("正在按当前格线重新分类…");
+  try {
+    if (!S.dataURL) S.dataURL = await fileToDataURL(S.file);
+    const j = await postJSON("/api/reclassify", {
+      image: S.dataURL, bbox: d.bbox, grid: d.grid,
+      classifier: $("classifier").value,
+    });
+    d.matrix = j.matrix;
+    d.black_count = j.black_count;
+    d.white_count = j.white_count;
+    S.state[di] = j.matrix.map((row) => row.slice());
+    renderAll();
+    setStatus("已按当前格线重新分类", "ok");
+  } catch (e) {
+    setStatus(`重新分类失败:${e.message}`, "err");
+  }
+}
+
+function renderCard(d, di) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset.card = di;
+  if (d.error || !d.matrix) {
+    card.classList.add("error");
+    card.innerHTML = `<h3>#${d.index ?? "?"} 识别失败</h3><div>${d.error || "未知错误"}</div>`;
+    return card;
+  }
+  const [nx, ny] = d.size;
+  const { b, w } = counts(di);
+  const h = document.createElement("h3");
+  h.innerHTML = `#${d.index} ${nx}×${ny} <span class="cnt">黑${b} 白${w}</span>`;
+  card.appendChild(h);
+
+  const ops = document.createElement("div");
+  ops.className = "ops";
+  const lineOps = [
+    ["+上行", 1, 0], ["-上行", 1, 0, true],
+    ["+下行", 1, 1], ["-下行", 1, 1, true],
+    ["+左列", 0, 0], ["-左列", 0, 0, true],
+    ["+右列", 0, 1], ["-右列", 0, 1, true],
+  ];
+  for (const [label, axis, side, del] of lineOps) {
+    ops.appendChild(makeButton(label, () => (del ? delLine : addLine)(di, axis, side)));
+  }
+  card.appendChild(ops);
+
+  const gridOps = document.createElement("div");
+  gridOps.className = "ops";
+  gridOps.appendChild(Object.assign(document.createElement("span"), { className: "opl", textContent: "格线" }));
+  const nudge = (text, dx, dy, title) => {
+    const b = makeButton(text, null, title);
+    b.onclick = (e) => nudgeGrid(di, dx * (e.shiftKey ? 5 : 1), dy * (e.shiftKey ? 5 : 1));
+    return b;
+  };
+  gridOps.appendChild(nudge("←", -1, 0, "格线左移 1px(Shift: 5px)"));
+  gridOps.appendChild(nudge("→", 1, 0, "格线右移 1px(Shift: 5px)"));
+  gridOps.appendChild(nudge("↑", 0, -1, "格线上移 1px(Shift: 5px)"));
+  gridOps.appendChild(nudge("↓", 0, 1, "格线下移 1px(Shift: 5px)"));
+  gridOps.appendChild(makeButton("整格←", () => shiftCells(di, 0, -1), "整格左移并重新分类"));
+  gridOps.appendChild(makeButton("整格→", () => shiftCells(di, 0, 1), "整格右移并重新分类"));
+  gridOps.appendChild(makeButton("整格↑", () => shiftCells(di, 1, -1), "整格上移并重新分类"));
+  gridOps.appendChild(makeButton("整格↓", () => shiftCells(di, 1, 1), "整格下移并重新分类"));
+  const scaleBtn = (text, factor, title) => {
+    const b = makeButton(text, null, title);
+    b.onclick = (e) => scaleGrid(di, e.shiftKey ? (factor > 1 ? 1.05 : 0.95) : factor);
+    return b;
+  };
+  gridOps.appendChild(scaleBtn("缩小", 0.99, "格线间距缩小 1%(Shift: 5%)"));
+  gridOps.appendChild(scaleBtn("放大", 1.01, "格线间距放大 1%(Shift: 5%)"));
+  gridOps.appendChild(makeButton("重置", () => resetGrid(di), "恢复自动对齐的格线"));
+  gridOps.appendChild(makeButton("自动对齐", () => autoAlign(di), "按黑子中心重新拟合格线并重新分类"));
+  gridOps.appendChild(makeButton("重新分类", () => reclassify(di), "按当前格线重新分类棋子"));
+  card.appendChild(gridOps);
+
+  const view = viewFor(d, di);
+  const box = document.createElement("div");
+  box.className = "box";
+  const canvas = document.createElement("canvas");
+  canvas.width = view.w;
+  canvas.height = view.h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, view.w, view.h);
+  if (S.page) {
+    const pw = S.page.naturalWidth, ph = S.page.naturalHeight;
+    const sx0 = Math.max(0, view.x0), sy0 = Math.max(0, view.y0);
+    const sx1 = Math.min(pw, view.x0 + view.w), sy1 = Math.min(ph, view.y0 + view.h);
+    if (sx1 > sx0 && sy1 > sy0) {
+      ctx.drawImage(
+        S.page, sx0, sy0, sx1 - sx0, sy1 - sy0,
+        sx0 - view.x0, sy0 - view.y0, sx1 - sx0, sy1 - sy0,
+      );
+    }
+  }
+  canvas.setAttribute("aria-label", `棋图 #${d.index}`);
+  box.appendChild(canvas);
+
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${view.w} ${view.h}`);
+  // 浅色虚线格线:便于判断识别格线是否与底图对齐
+  const gx0 = view.gx[0], gx1 = view.gx[nx - 1];
+  const gy0 = view.gy[0], gy1 = view.gy[ny - 1];
+  for (const x of view.gx) {
+    const l = document.createElementNS(svgNS, "line");
+    l.setAttribute("x1", x); l.setAttribute("y1", gy0);
+    l.setAttribute("x2", x); l.setAttribute("y2", gy1);
+    l.setAttribute("stroke", "rgba(22,163,74,0.30)");
+    l.setAttribute("stroke-width", "1");
+    l.setAttribute("stroke-dasharray", "3 3");
+    l.setAttribute("vector-effect", "non-scaling-stroke");
+    svg.appendChild(l);
+  }
+  for (const y of view.gy) {
+    const l = document.createElementNS(svgNS, "line");
+    l.setAttribute("x1", gx0); l.setAttribute("y1", y);
+    l.setAttribute("x2", gx1); l.setAttribute("y2", y);
+    l.setAttribute("stroke", "rgba(22,163,74,0.30)");
+    l.setAttribute("stroke-width", "1");
+    l.setAttribute("stroke-dasharray", "3 3");
+    l.setAttribute("vector-effect", "non-scaling-stroke");
+    svg.appendChild(l);
+  }
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const c = document.createElementNS(svgNS, "circle");
+      c.setAttribute("cx", view.gx[i]);
+      c.setAttribute("cy", view.gy[j]);
+      c.dataset.i = i;
+      c.dataset.j = j;
+      c.onclick = (e) => {
+        const s = S.state[di];
+        if (e.shiftKey) s[j][i] = s[j][i] === 2 ? 0 : 2;
+        else s[j][i] = (s[j][i] + 1) % 3;
+        paintCard(di);
+      };
+      c.oncontextmenu = (e) => {
+        e.preventDefault();
+        S.state[di][j][i] = 0;
+        paintCard(di);
+      };
+      svg.appendChild(c);
+    }
+  }
+  box.appendChild(svg);
+  card.appendChild(box);
+
+  const foot = document.createElement("div");
+  foot.className = "foot";
+  foot.innerHTML = "<span>点击:空→黑→白 · Shift:白 · 右键:清空 · 格线不齐用「格线」按钮微调</span>";
+  foot.appendChild(makeButton("导出 SGF", () => exportSGF(di)));
+  card.appendChild(foot);
+
+  queueMicrotask(() => paintCard(di));
+  return card;
+}
+
+function renderAll() {
+  const wrap = $("diagrams");
+  wrap.innerHTML = "";
+  if (!S.data) return;
+  S.data.diagrams.forEach((d, di) => wrap.appendChild(renderCard(d, di)));
+  const valid = S.data.diagrams.filter((d) => d.matrix).length;
+  $("summary").textContent = `${baseName()} · ${S.data.count} 个棋图(可修正 ${valid})`;
+}
+
+function coords(d, s) {
+  const [nx, ny] = d.size;
+  const B = [], W = [];
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const lab = COLS[i] + (ny - j);
+    if (s[j][i] === 1) B.push(lab);
+    if (s[j][i] === 2) W.push(lab);
+  }
+  return { B, W };
+}
+
+function sgf(d, s) {
+  const [nx, ny] = d.size;
+  let ab = "", aw = "";
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const t = String.fromCharCode(97 + i) + String.fromCharCode(97 + j);
+    if (s[j][i] === 1) ab += `[${t}]`;
+    if (s[j][i] === 2) aw += `[${t}]`;
+  }
+  const sz = nx === ny ? `${nx}` : `${nx}:${ny}`;
+  return `(;GM[1]FF[4]CA[UTF-8]SZ[${sz}]` + (ab ? `AB${ab}` : "") + (aw ? `AW${aw}` : "") + ")";
+}
+
+function download(name, text) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function exportJSON() {
+  if (!S.data) return;
+  const out = [];
+  S.data.diagrams.forEach((d, di) => {
+    const s = S.state[di];
+    if (!s) return;
+    const { B, W } = coords(d, s);
+    out.push({
+      index: d.index,
+      size: d.size,
+      bbox: d.bbox,
+      black: B,
+      white: W,
+      black_count: B.length,
+      white_count: W.length,
+      matrix: s,
+      sgf: sgf(d, s),
+    });
+  });
+  download(`${baseName()}_corrected.json`, JSON.stringify({ diagrams: out }, null, 2));
+}
+
+function exportSGF(di) {
+  const d = S.data.diagrams[di];
+  const s = S.state[di];
+  if (!d || !s) return;
+  download(`${baseName()}_${d.index}.sgf`, sgf(d, s) + "\n");
+}
+
+$("exportJson").onclick = exportJSON;
+$("resetAll").onclick = () => {
+  if (!S.data) return;
+  S.state = S.data.diagrams.map((d) => d.matrix ? d.matrix.map((row) => row.slice()) : null);
+  renderAll();
+};
+})();
+</script>
+</body>
+</html>

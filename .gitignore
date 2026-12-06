@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-torch/
+.venv*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# 生成物
+out/
+experiments/
+*.log
+
+# 系统/编辑器/本地配置
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.claude/settings.local.json
+.env
+.env.*
+!.env.example
+
+# 下载残留
+*.part
